@@ -13,7 +13,7 @@ from sglang.srt.layers.moe.topk import StandardTopKOutput
 
 def get_model_config(tp_size: int):
     config = AutoConfig.from_pretrained(
-        "deepseek-ai/deepseek-R1", trust_remote_code=True
+        "/workdir/huggingface.co/deepseek-ai/DeepSeek-V3-0324/", trust_remote_code=True
     )
     E = config.n_routed_experts
     topk = config.num_experts_per_tok
@@ -125,8 +125,6 @@ def run_test(tp_size, batch_size, model_config, check=False):
     expert_offsets = torch.empty((E + 1,), dtype=torch.int32, device="cuda")
     problem_sizes1 = torch.empty((E, 3), dtype=torch.int32, device="cuda")
     problem_sizes2 = torch.empty((E, 3), dtype=torch.int32, device="cuda")
-
-    topk_output = StandardTopKOutput(topk_weights, topk_ids, router_logits)
 
     # --- Lambdas for Benchmarking ---
     cutlass_lambda = lambda: cutlass_fused_experts_fp8(
