@@ -307,6 +307,10 @@ def scaled_fp4_grouped_quant(
             an uint8.
         output_scales: The blockscale tensor in FP8-E4M3, with shape (32, 4, rm, 4, rk, l)
             but the physical layout is (l, rm, rk, 32, 4, 4).
+    Note:
+        For the shape of output_scales, `32 * 4 * rm` is a padded m to nearest multiple of 128.
+        `4 * rk` is a padded `k // 16` to nearest multiple of 4. These layout constants are
+        required by the NVIDIA Blackwell MMA operations.
     """
     device = input_tensor.device
     l, m, k = input_tensor.shape
