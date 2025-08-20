@@ -23,6 +23,11 @@ impl ConfigValidator {
 
         Self::validate_compatibility(config)?;
 
+        // Validate IGW configuration if enabled
+        if config.enable_igw {
+            Self::validate_igw(config)?;
+        }
+
         // Validate effective retry/CB configs (respect disable flags)
         let retry_cfg = config.effective_retry_config();
         let cb_cfg = config.effective_circuit_breaker_config();
@@ -342,8 +347,55 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// Validate IGW configuration
+    fn validate_igw(config: &RouterConfig) -> ConfigResult<()> {
+        let igw = config
+            .igw
+            .as_ref()
+            .ok_or_else(|| ConfigError::ValidationFailed {
+                reason: "IGW mode enabled but no IGW configuration provided".to_string(),
+            })?;
+
+        // Validate scheduler endpoints exist
+        if igw.scheduler_endpoints.is_empty() {
+            return Err(ConfigError::ValidationFailed {
+                reason: "IGW mode requires at least one scheduler endpoint".to_string(),
+            });
+        }
+
+        // Basic validation for each endpoint
+        for endpoint in &igw.scheduler_endpoints {
+            if endpoint.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "scheduler_endpoint".to_string(),
+                    value: endpoint.clone(),
+                    reason: "Endpoint cannot be empty".to_string(),
+                });
+            }
+
+            // Just check it starts with a valid protocol
+            if !endpoint.starts_with("grpc://")
+                && !endpoint.starts_with("http://")
+                && !endpoint.starts_with("https://")
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "scheduler_endpoint".to_string(),
+                    value: endpoint.clone(),
+                    reason: "Endpoint must start with grpc://, http://, or https://".to_string(),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
     /// Validate compatibility between different configuration sections
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        // IGW mode is independent - skip other compatibility checks when enabled
+        if config.enable_igw {
+            return Ok(());
+        }
+
         // All policies are now supported for both router types thanks to the unified trait design
         // No mode/policy restrictions needed anymore
 
@@ -678,5 +730,39 @@ mod tests {
         if let Err(e) = result {
             assert!(e.to_string().contains("prefill requires at least 2"));
         }
+    }
+
+    // ============= IGW Configuration Validation Tests =============
+
+    #[test]
+    fn test_validate_igw_disabled() {
+        let config = RouterConfig::default();
+        // IGW disabled by default, validation should pass
+        assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn test_validate_igw_enabled_without_config() {
+        let mut config = RouterConfig::default();
+        config.enable_igw = true;
+        // No IGW config provided
+
+        let result = ConfigValidator::validate(&config);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no IGW configuration provided"));
+    }
+
+    #[test]
+    fn test_validate_igw_enabled_with_config() {
+        let mut config = RouterConfig::default();
+        config.enable_igw = true;
+        config.igw = Some(types::IGWConfig {
+            scheduler_endpoints: vec!["grpc://scheduler:50051".to_string()],
+        });
+
+        assert!(ConfigValidator::validate(&config).is_ok());
     }
 }
