@@ -71,6 +71,7 @@ from sglang.srt.managers.io_struct import (
     AbortReq,
     CloseSessionReqInput,
     ConfigureLoggingReq,
+    ConvertDisaggregationRoleReqInput,
     EmbeddingReqInput,
     GenerateReqInput,
     GetWeightsByNameReqInput,
@@ -633,6 +634,19 @@ async def update_weights_from_distributed(
     else:
         return ORJSONResponse(content, status_code=HTTPStatus.BAD_REQUEST)
 
+
+@app.post("/convert_pd_role")
+async def convert_pd_role(obj: ConvertDisaggregationRoleReqInput):
+    """Convert the role of the current PD server."""
+    success, message, bootstrap_port = (
+        await _global_state.tokenizer_manager.convert_pd_role(obj)
+    )
+    logger.info(f"{message}")
+    content = {"success": success, "message": message, "bootstrap_port": bootstrap_port}
+    if success:
+        return ORJSONResponse(content, status_code=200)
+    else:
+        return ORJSONResponse(content, status_code=HTTPStatus.BAD_REQUEST)
 
 @app.post("/update_weight_version")
 async def update_weight_version(obj: UpdateWeightVersionReqInput, request: Request):

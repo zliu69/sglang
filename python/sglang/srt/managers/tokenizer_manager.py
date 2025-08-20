@@ -73,6 +73,8 @@ from sglang.srt.managers.io_struct import (
     BatchTokenIDOut,
     CloseSessionReqInput,
     ConfigureLoggingReq,
+    ConvertDisaggregationRoleReqInput,
+    ConvertDisaggregationRoleReqOutput,
     EmbeddingReqInput,
     ExpertDistributionReq,
     ExpertDistributionReqOutput,
@@ -120,7 +122,7 @@ from sglang.srt.managers.scheduler import is_health_check_generate_req
 from sglang.srt.managers.scheduler_input_blocker import input_blocker_guard_region
 from sglang.srt.metrics.collector import TokenizerMetricsCollector
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.server_args import PortArgs, ServerArgs
+from sglang.srt.server_args import PortArgs, ServerArgs, is_port_available
 from sglang.srt.utils import (
     dataclass_to_string_truncated,
     get_bool_env_var,
@@ -392,6 +394,9 @@ class TokenizerManager:
         self.update_lora_adapter_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
         )
+        self.convert_pd_role_communicator = _Communicator(
+            self.send_to_scheduler, server_args.dp_size
+        )
 
         self._result_dispatcher = TypeBasedDispatcher(
             [
@@ -461,6 +466,10 @@ class TokenizerManager:
                 (
                     LoRAUpdateResult,
                     self.update_lora_adapter_communicator.handle_recv,
+                ),
+                (
+                    ConvertDisaggregationRoleReqOutput,
+                    self.convert_pd_role_communicator.handle_recv,
                 ),
                 (HealthCheckOutput, lambda x: None),
             ]
@@ -1262,6 +1271,92 @@ class TokenizerManager:
             await self.set_internal_state_communicator(obj)
         )
         return [res.internal_state for res in responses]
+
+    async def convert_pd_role(
+        self, obj: ConvertDisaggregationRoleReqInput
+    ) -> Tuple[bool, str]:
+        if not self.server_args.enable_pd_convert:
+            return False, "PD role conversion is not enabled.", None
+
+        if obj.check_idle:
+            req = obj
+        elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            # start a bootstarp server first
+            kv_bootstrap_server_class = get_kv_class(
+                self.disaggregation_transfer_backend, KVClassType.BOOTSTRAP_SERVER
+            )
+            # find a free port
+            bootstrap_port = 8998
+            while True:
+                if is_port_available(bootstrap_port):
+                    break
+                else:
+                    bootstrap_port += 1
+            self.bootstrap_server = kv_bootstrap_server_class(
+                bootstrap_port,
+            )
+            self.server_args.disaggregation_bootstrap_port = bootstrap_port
+            obj.bootstrap_port = bootstrap_port
+            req = obj
+            if obj.SGLANG_DISAGGREGATION_THREAD_POOL_SIZE is not None:
+                os.environ["SGLANG_DISAGGREGATION_THREAD_POOL_SIZE"] = (
+                    obj.SGLANG_DISAGGREGATION_THREAD_POOL_SIZE
+                )
+            else:
+                os.environ.pop("SGLANG_DISAGGREGATION_THREAD_POOL_SIZE", None)
+
+            if obj.SGLANG_DISAGGREGATION_QUEUE_SIZE is not None:
+                os.environ["SGLANG_DISAGGREGATION_QUEUE_SIZE"] = (
+                    obj.SGLANG_DISAGGREGATION_QUEUE_SIZE
+                )
+            else:
+                os.environ.pop("SGLANG_DISAGGREGATION_QUEUE_SIZE", None)
+
+            if obj.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT is not None:
+                os.environ["SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT"] = (
+                    obj.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
+                )
+            else:
+                os.environ.pop("SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT", None)
+        elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            req = obj
+            if obj.SGLANG_DISAGGREGATION_WAITING_TIMEOUT is not None:
+                os.environ["SGLANG_DISAGGREGATION_WAITING_TIMEOUT"] = (
+                    obj.SGLANG_DISAGGREGATION_WAITING_TIMEOUT
+                )
+            else:
+                os.environ.pop("SGLANG_DISAGGREGATION_WAITING_TIMEOUT", None)
+
+            if obj.SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURES is not None:
+                os.environ["SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURES"] = (
+                    obj.SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURES
+                )
+            else:
+                os.environ.pop("SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURES", None)
+
+            if obj.SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL is not None:
+                os.environ["SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL"] = (
+                    obj.SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL
+                )
+            else:
+                os.environ.pop("SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL", None)
+        else:
+            return False, "Not support converting disaggregation of 'null'", None
+
+        responses: List[ConvertDisaggregationRoleReqOutput] = (
+            await self.convert_pd_role_communicator(req)
+        )
+        if obj.check_idle:
+            return responses[0].success, responses[0].message, None
+        elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            # stop the bootstrap server
+            self.bootstrap_server.close()
+            del self.bootstrap_server
+            self.disaggregation_mode = DisaggregationMode.DECODE
+            return responses[0].success, responses[0].message, None
+        else:
+            self.disaggregation_mode = DisaggregationMode.PREFILL
+            return responses[0].success, responses[0].message, bootstrap_port
 
     async def get_load(self) -> dict:
         # TODO(lsyin): fake load report server

@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import logging
 import random
+import time
 import urllib
 from itertools import chain
 from typing import List, Optional
@@ -17,6 +18,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 
 from sglang.srt.disaggregation.utils import PDRegistryRequest
+from sglang.srt.managers.io_struct import ConvertDisaggregationRoleReqInput
 from sglang.srt.utils import maybe_wrap_ipv6_address
 
 AIOHTTP_STREAM_READ_CHUNK_SIZE = (
@@ -61,6 +63,14 @@ class MiniLoadBalancer:
 
     def add_decode_server(self, new_decode_server: str):
         self.decode_servers.append(new_decode_server)
+
+    def remove_prefill_server(self, prefill_url: str):
+        index_to_remove = self.prefill_servers.index(prefill_url)
+        del self.prefill_configs[index_to_remove]
+        del self.prefill_servers[index_to_remove]
+
+    def remove_decode_server(self, decode_url: str):
+        self.decode_servers.remove(decode_url)
 
     def select_pair(self):
         # TODO: return some message instead of panic
@@ -399,6 +409,108 @@ async def register(obj: PDRegistryRequest):
     )
 
     return Response(status_code=200)
+
+
+@app.post("/convert_pd_role")
+async def convert_pd_role(obj: ConvertDisaggregationRoleReqInput):
+    """Convert identity of a PD server"""
+    start_time = time.perf_counter()
+
+    server_url = obj.server_url
+    if server_url in load_balancer.prefill_servers:
+        if len(load_balancer.prefill_servers) <= 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot convert {server_url} to decode, at least one prefill server is required.",
+            )
+        current_role = "prefill"
+        load_balancer.remove_prefill_server(server_url)
+        logger.info(
+            f"Stop sending req to {server_url}. Waiting for prefill to finish all reqs."
+        )
+    elif server_url in load_balancer.decode_servers:
+        if len(load_balancer.decode_servers) <= 1:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Cannot convert {server_url} to prefill, at least one decode server is required.",
+            )
+        current_role = "decode"
+        load_balancer.remove_decode_server(server_url)
+        logger.info(
+            f"Stop sending req to {server_url}. Waiting for decode to finish all reqs."
+        )
+    else:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Invalid URL:{server_url}. The server may be not registered.",
+        )
+
+    # wait 60s for server to finish all requests
+    max_tries = 60
+    async with aiohttp.ClientSession() as session:
+        try:
+            while max_tries > 0:
+                response = await session.post(
+                    f"{server_url}/convert_pd_role", json=dataclasses.asdict(obj)
+                )
+                content = await response.json()
+                if content["success"]:
+                    break
+                else:
+                    logger.warning(
+                        f"There are some request to server {server_url} haven't been done. Waiting..."
+                    )
+                max_tries -= 1
+                await asyncio.sleep(1)
+        except:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Wait 100s for server: {server_url} to finish all reqs. "
+                f"May be caused by: 1. Server is stuck or shut down, 2. 60s is not enough for server to finish all reqs.",
+            )
+
+    async with aiohttp.ClientSession() as session:
+        response = await session.post(f"{server_url}/flush_cache")
+
+    obj.check_idle = False
+    async with aiohttp.ClientSession() as session:
+        response = await session.post(
+            f"{server_url}/convert_pd_role", json=dataclasses.asdict(obj)
+        )
+        content = await response.json()
+
+    # wait scheduler event loop ready
+    async with aiohttp.ClientSession() as session:
+        try:
+            response = await session.get(f"{server_url}/get_server_info", timeout=10)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Can not receive server info from {server_url} in 10s, maybe role conversion failed.",
+            )
+
+    finished_time = time.perf_counter()
+    logger.info(
+        f"Convert role finished in {(finished_time-start_time):.2f}s, response: {content}"
+    )
+
+    if content["success"]:
+        if current_role == "prefill":
+            load_balancer.add_decode_server(server_url)
+            logger.info(f"Converted prefill server to decode: {server_url}")
+        else:
+            load_balancer.add_prefill_server(
+                PrefillConfig(url=server_url, bootstrap_port=content["bootstrap_port"])
+            )
+            logger.info(f"Converted decode server to prefill: {server_url}")
+            logger.info(f"prefill server bootstrap port: {content['bootstrap_port']}")
+        await asyncio.sleep(5)
+        return Response(status_code=200)
+    else:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to convert identity for server: {server_url}",
+        )
 
 
 def run(prefill_configs, decode_addrs, host, port):
